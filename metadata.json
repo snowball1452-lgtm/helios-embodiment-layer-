@@ -1,0 +1,6 @@
+{
+  "name": "Helios Agent",
+  "description": "Autonomous Android AI agent with native Helios Tri-Merkle substrate, hybrid Ollama and Gemini routing, sandboxed & remote computer workspace, and Google OAuth Workspace tools.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

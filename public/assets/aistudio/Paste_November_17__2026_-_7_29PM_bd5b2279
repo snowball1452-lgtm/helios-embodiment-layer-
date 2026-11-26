@@ -1,0 +1,1698 @@
+1. rust/Cargo.toml
+Toml
+[package]
+name = "helios_core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "helios_core"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+flutter_rust_bridge = "=2.13.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "sync", "macros", "time"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+blake3 = "1.6"
+redb = "2.4"
+dashmap = "6.1"
+anyhow = "1.0"
+
+[dev-dependencies]
+tempfile = "3.15"
+(Note: Adding "rlib" to crate-type ensures cargo test and integration tests link cleanly alongside cdylib/staticlib for Flutter FFI.)
+2. rust/src/lib.rs
+Rust
+pub mod api;
+pub mod blob_pheno;
+pub mod crt_tuner;
+pub mod lithium_physarum;
+pub mod tri_merkle;
+
+use std::fmt;
+
+/// 32-byte Blake3 digest used across all three Tri-Merkle axes and blob CIDs.
+pub type Hash32 = [u8; 32];
+
+/// Genesis anchor for fresh Causal and Field chains.
+pub const GENESIS_HASH: Hash32 = [0u8; 32];
+
+/// Unified error type for the Helios substrate.
+#[derive(Debug)]
+pub enum HeliosError {
+    Io(std::io::Error),
+    Db(String),
+    Codec(String),
+    InvalidCid(String),
+    QuarantineViolation(String),
+    IntegrityFailure { cid: String, reason: String },
+    NotInitialized,
+}
+
+impl fmt::Display for HeliosError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Db(msg) => write!(f, "redb error: {msg}"),
+            Self::Codec(msg) => write!(f, "codec error: {msg}"),
+            Self::InvalidCid(cid) => write!(f, "invalid CID: {cid}"),
+            Self::QuarantineViolation(msg) => write!(f, "quarantine violation: {msg}"),
+            Self::IntegrityFailure { cid, reason } => {
+                write!(f, "integrity failure on {cid}: {reason}")
+            }
+            Self::NotInitialized => write!(f, "Heliocentric engine is not initialized"),
+        }
+    }
+}
+
+impl std::error::Error for HeliosError {}
+
+impl From<std::io::Error> for HeliosError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<serde_json::Error> for HeliosError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Codec(err.to_string())
+    }
+}
+
+impl From<redb::Error> for HeliosError {
+    fn from(err: redb::Error) -> Self {
+        Self::Db(err.to_string())
+    }
+}
+
+impl From<redb::DatabaseError> for HeliosError {
+    fn from(err: redb::DatabaseError) -> Self {
+        Self::Db(err.to_string())
+    }
+}
+
+impl From<redb::TransactionError> for HeliosError {
+    fn from(err: redb::TransactionError) -> Self {
+        Self::Db(err.to_string())
+    }
+}
+
+impl From<redb::TableError> for HeliosError {
+    fn from(err: redb::TableError) -> Self {
+        Self::Db(err.to_string())
+    }
+}
+
+impl From<redb::StorageError> for HeliosError {
+    fn from(err: redb::StorageError) -> Self {
+        Self::Db(err.to_string())
+    }
+}
+
+impl From<redb::CommitError> for HeliosError {
+    fn from(err: redb::CommitError) -> Self {
+        Self::Db(err.to_string())
+    }
+}
+
+pub type HeliosResult<T> = Result<T, HeliosError>;
+
+pub fn hash_to_hex(hash: &Hash32) -> String {
+    blake3::Hash::from_bytes(*hash).to_hex().to_string()
+}
+
+pub fn hex_to_hash(hex: &str) -> HeliosResult<Hash32> {
+    let parsed = blake3::Hash::from_hex(hex.as_bytes())
+        .map_err(|_| HeliosError::InvalidCid(hex.to_string()))?;
+    Ok(*parsed.as_bytes())
+}
+3. rust/src/crt_tuner.rs
+Rust
+use serde::{Deserialize, Serialize};
+
+pub const CRT_LANES: usize = 256;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct CrtTuneStatus {
+    pub sync_coherence: f32,
+    pub locked: bool,
+    pub mean_burn_in: f32,
+    pub frame_count: u64,
+}
+
+/// Fixed 2 KB L1-cache CRT Static-to-Picture Tuner with Fickian Li+ anti-burn-in.
+/// Never allocates on the heap and never grows in RAM.
+#[derive(Clone, Debug)]
+pub struct CrtSignalField {
+    pub phosphor: [f32; CRT_LANES],
+    pub li_burn_in: [f32; CRT_LANES],
+    pub sync_coherence: f32,
+    pub lock_threshold: f32,
+    pub frame_count: u64,
+}
+
+impl Default for CrtSignalField {
+    fn default() -> Self {
+        Self::new(0.70)
+    }
+}
+
+impl CrtSignalField {
+    pub fn new(lock_threshold: f32) -> Self {
+        Self {
+            phosphor: [0.0; CRT_LANES],
+            li_burn_in: [0.0; CRT_LANES],
+            sync_coherence: 0.0,
+            lock_threshold: lock_threshold.clamp(0.1, 0.99),
+            frame_count: 0,
+        }
+    }
+
+    /// Single-pass fixed-size tick: cancels broadband noise while lithium diffusion
+    /// prevents unverified "screen burn-in" from misleading repetitive bursts.
+    #[inline(always)]
+    pub fn tune_frame(&mut self, incoming_wave: &[f32; CRT_LANES], verified: bool) -> CrtTuneStatus {
+        let mut dot_signal = 0.0_f32;
+        let mut norm_a = 0.0_f32;
+        let mut norm_b = 0.0_f32;
+        let mut burn_sum = 0.0_f32;
+
+        for i in 0..CRT_LANES {
+            let sample = if incoming_wave[i].is_finite() {
+                incoming_wave[i].clamp(-10.0, 10.0)
+            } else {
+                0.0
+            };
+
+            let left = self.li_burn_in[(i + CRT_LANES - 1) & (CRT_LANES - 1)];
+            let right = self.li_burn_in[(i + 1) & (CRT_LANES - 1)];
+            let laplacian = 0.5 * (left + right) - self.li_burn_in[i];
+
+            let strip = if verified { 0.12 } else { 0.0 };
+            self.li_burn_in[i] = (self.li_burn_in[i]
+                + 0.08 * laplacian
+                + 0.05 * sample.abs()
+                - strip)
+                .clamp(0.0, 0.95);
+
+            let headroom = 1.0 - self.li_burn_in[i];
+            self.phosphor[i] = 0.88 * self.phosphor[i] + (0.12 * headroom) * sample;
+
+            dot_signal += self.phosphor[i] * sample;
+            norm_a += self.phosphor[i] * self.phosphor[i];
+            norm_b += sample * sample;
+            burn_sum += self.li_burn_in[i];
+        }
+
+        let denom = (norm_a.sqrt() * norm_b.sqrt()).max(1e-6);
+        self.sync_coherence = (dot_signal / denom).clamp(0.0, 1.0);
+        self.frame_count = self.frame_count.saturating_add(1);
+
+        CrtTuneStatus {
+            sync_coherence: self.sync_coherence,
+            locked: self.sync_coherence >= self.lock_threshold,
+            mean_burn_in: burn_sum / (CRT_LANES as f32),
+            frame_count: self.frame_count,
+        }
+    }
+
+    /// Deterministic, zero-heap spectral projection from arbitrary bytes into 256 lanes.
+    pub fn project_bytes_to_wave(bytes: &[u8]) -> [f32; CRT_LANES] {
+        let mut wave = [0.0_f32; CRT_LANES];
+        if bytes.is_empty() {
+            return wave;
+        }
+        // Hash into 8 Blake3 XOF blocks (256 bytes) + positional byte resonance
+        let mut xof = [0u8; CRT_LANES];
+        blake3::Hasher::new()
+            .update(b"HELIOS_CRT_WAVE_V1")
+            .update(bytes)
+            .finalize_xof()
+            .fill(&mut xof);
+
+        for i in 0..CRT_LANES {
+            let signed_xof = ((xof[i] as f32) / 127.5) - 1.0;
+            let raw_b = bytes[i % bytes.len()] as f32 / 255.0;
+            wave[i] = (0.75 * signed_xof) + (0.25 * (raw_b * 2.0 - 1.0));
+        }
+        wave
+    }
+
+    pub fn reset_phosphor(&mut self) {
+        self.phosphor = [0.0; CRT_LANES];
+        self.sync_coherence = 0.0;
+    }
+}
+4. rust/src/lithium_physarum.rs
+Rust
+use crate::Hash32;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ModelTier {
+    HydrogenFast,
+    CarbonDeep,
+}
+
+/// Unified Ring 2 Pipe: Slime-Mold Conductivity + Fickian Lithium Intercalation + Dendrite Impedance.
+/// Prevents autopoietic lock-in / echo chambers on fast misleading routes.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DiffusiveSynapse {
+    pub from_cid: Hash32,
+    pub to_cid: Hash32,
+    pub tier: ModelTier,
+    pub mold_conductivity: f64,
+    pub li_occupancy_theta: f64,
+    pub dendrite_impedance: f64,
+    pub li_diffusivity: f64,
+    pub viscosity_hint: f64,
+    pub last_step_unix_ms: u64,
+}
+
+/// Cross-platform fixed-point summary of Ring 2 topology hashed into Tri-Merkle Axis 3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuantizedSynapseField {
+    pub mean_conductance_q16: u16,
+    pub mean_li_theta_q16: u16,
+    pub mean_dendrite_q16: u16,
+}
+
+impl DiffusiveSynapse {
+    pub fn new(from_cid: Hash32, to_cid: Hash32, tier: ModelTier, now_unix_ms: u64) -> Self {
+        Self {
+            from_cid,
+            to_cid,
+            tier,
+            mold_conductivity: 0.5,
+            li_occupancy_theta: 0.05,
+            dendrite_impedance: 0.0,
+            li_diffusivity: 0.25,
+            viscosity_hint: 0.3,
+            last_step_unix_ms: now_unix_ms,
+        }
+    }
+
+    pub fn edge_key(from_hex: &str, to_hex: &str) -> String {
+        format!("{from_hex}:{to_hex}")
+    }
+
+    /// Effective routing conductance combining Physarum tier match, Li+ lattice vacancy (1 - theta),
+    /// fluid backpressure, and unverified dendrite impedance.
+    pub fn effective_conductance(&self, task_viscosity: f64, queue_pressure: f64) -> f64 {
+        let visc = if task_viscosity.is_finite() {
+            task_viscosity.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let press = if queue_pressure.is_finite() {
+            queue_pressure.max(0.0)
+        } else {
+            0.0
+        };
+
+        let tier_match = match (self.tier, visc >= 0.7) {
+            (ModelTier::CarbonDeep, true) => 1.5,
+            (ModelTier::HydrogenFast, false) => 1.4,
+            _ => 0.7,
+        };
+
+        let vacancy = (1.0 - self.li_occupancy_theta).clamp(0.02, 1.0);
+        (self.mold_conductivity * tier_match * vacancy)
+            / (1.0 + self.dendrite_impedance + press * visc)
+    }
+
+    /// Step coupled Physarum + Fickian Li+ physics over `dt_secs`.
+    pub fn step_lithium_mold(
+        &mut self,
+        flux_q: f64,
+        verified_ground_truth: bool,
+        neighbor_mean_theta: f64,
+        dt_secs: f64,
+        now_unix_ms: u64,
+    ) {
+        let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+            dt_secs.min(3600.0)
+        } else {
+            0.0
+        };
+        if dt == 0.0 {
+            self.last_step_unix_ms = now_unix_ms;
+            return;
+        }
+
+        let q = if flux_q.is_finite() { flux_q.abs() } else { 0.0 };
+        let neighbor = if neighbor_mean_theta.is_finite() {
+            neighbor_mean_theta.clamp(0.0, 0.99)
+        } else {
+            self.li_occupancy_theta
+        };
+
+        // 1. Fickian diffusion + intercalation inflow
+        let laplacian_theta = neighbor - self.li_occupancy_theta;
+        let inflow = 0.15 * q;
+        self.li_occupancy_theta = (self.li_occupancy_theta
+            + (self.li_diffusivity * laplacian_theta + inflow) * dt)
+            .clamp(0.0, 0.99);
+
+        // 2. Dendrite impedance: unverified high flux grows impedance; truth strips it
+        if verified_ground_truth {
+            self.dendrite_impedance = (self.dendrite_impedance - 0.35 * dt).max(0.0);
+        } else if q > 0.1 {
+            self.dendrite_impedance =
+                (self.dendrite_impedance + (q.powf(1.5) * 0.4) * dt).min(100.0);
+        }
+
+        // 3. Coupled mold growth vs Li-assisted chemical etching
+        let li_breakdown = 0.06 + 0.25 * self.li_occupancy_theta * self.dendrite_impedance;
+        let growth = if verified_ground_truth {
+            q.powf(1.15)
+        } else {
+            0.15 * q
+        };
+
+        self.mold_conductivity = (self.mold_conductivity
+            + (growth - li_breakdown * self.mold_conductivity) * dt)
+            .clamp(0.02, 10.0);
+
+        self.viscosity_hint = (0.85 * self.viscosity_hint
+            + 0.15 * (self.dendrite_impedance / (1.0 + self.dendrite_impedance)))
+            .clamp(0.0, 1.0);
+        self.last_step_unix_ms = now_unix_ms;
+    }
+}
+
+/// Deterministic order-independent aggregation of Ring 2 synapses into fixed-point Q16 ints.
+pub fn quantize_synapse_field(synapses: &[DiffusiveSynapse]) -> QuantizedSynapseField {
+    if synapses.is_empty() {
+        return QuantizedSynapseField {
+            mean_conductance_q16: 0,
+            mean_li_theta_q16: 0,
+            mean_dendrite_q16: 0,
+        };
+    }
+
+    let mut cond_acc: u64 = 0;
+    let mut theta_acc: u64 = 0;
+    let mut dend_acc: u64 = 0;
+
+    for s in synapses {
+        let c = if s.mold_conductivity.is_finite() {
+            (s.mold_conductivity.clamp(0.0, 10.0) * 6553.5).round() as u64
+        } else {
+            0
+        };
+        let t = if s.li_occupancy_theta.is_finite() {
+            (s.li_occupancy_theta.clamp(0.0, 1.0) * 65535.0).round() as u64
+        } else {
+            0
+        };
+        let d = if s.dendrite_impedance.is_finite() {
+            (s.dendrite_impedance.clamp(0.0, 100.0) * 655.35).round() as u64
+        } else {
+            0
+        };
+        cond_acc = cond_acc.saturating_add(c);
+        theta_acc = theta_acc.saturating_add(t);
+        dend_acc = dend_acc.saturating_add(d);
+    }
+
+    let n = synapses.len() as u64;
+    QuantizedSynapseField {
+        mean_conductance_q16: (cond_acc / n).min(u16::MAX as u64) as u16,
+        mean_li_theta_q16: (theta_acc / n).min(u16::MAX as u64) as u16,
+        mean_dendrite_q16: (dend_acc / n).min(u16::MAX as u64) as u16,
+    }
+}
+5. rust/src/tri_merkle.rs
+Rust
+use crate::lithium_physarum::QuantizedSynapseField;
+use crate::{Hash32, HeliosError, HeliosResult};
+use blake3::Hasher;
+use serde::{Deserialize, Serialize};
+
+pub const SPLAT_BYTE_LEN: usize = 68;
+pub const TRIAD_BYTE_LEN: usize = 128;
+
+/// Compact 8D Anisotropic Gaussian Splat (68 bytes).
+/// Maps directly to uncertainty-aware `sigma`: `inv_diag_var[d] = 1.0 / sigma^2`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GaussianSplat8D {
+    pub mu: [f32; 8],
+    pub inv_diag_var: [f32; 8],
+    pub weight: f32,
+}
+
+impl Default for GaussianSplat8D {
+    fn default() -> Self {
+        Self {
+            mu: [0.0; 8],
+            inv_diag_var: [1.0; 8],
+            weight: 1.0,
+        }
+    }
+}
+
+impl GaussianSplat8D {
+    pub fn from_sigma(mu: [f32; 8], sigma: f32, weight: f32) -> Self {
+        let s = if sigma.is_finite() {
+            sigma.clamp(0.05, 10.0)
+        } else {
+            1.0
+        };
+        let precision = 1.0 / (s * s);
+        let clean_mu = mu.map(|v| if v.is_finite() { v.clamp(-4.0, 4.0) } else { 0.0 });
+        let clean_w = if weight.is_finite() {
+            weight.clamp(0.0, 10.0)
+        } else {
+            1.0
+        };
+        Self {
+            mu: clean_mu,
+            inv_diag_var: [precision; 8],
+            weight: clean_w,
+        }
+    }
+
+    /// Omni-directional Gaussian field evaluation from any query point `x`.
+    #[inline(always)]
+    pub fn field_influence(&self, x: &[f32; 8]) -> f32 {
+        let mut mahalanobis_sq = 0.0_f32;
+        for d in 0..8 {
+            let xd = if x[d].is_finite() { x[d] } else { 0.0 };
+            let md = if self.mu[d].is_finite() { self.mu[d] } else { 0.0 };
+            let iv = if self.inv_diag_var[d].is_finite() {
+                self.inv_diag_var[d].max(0.0)
+            } else {
+                1.0
+            };
+            let diff = xd - md;
+            mahalanobis_sq += diff * diff * iv;
+        }
+        let w = if self.weight.is_finite() { self.weight } else { 0.0 };
+        w * (-0.5 * mahalanobis_sq).exp()
+    }
+
+    /// Deterministic spatial Morton/cell quantization for Tri-Merkle Axis 3.
+    pub fn quantized_field_cell(&self) -> [u8; 8] {
+        let mut cell = [0u8; 8];
+        for d in 0..8 {
+            let v = if self.mu[d].is_finite() { self.mu[d] } else { 0.0 };
+            cell[d] = ((v.clamp(-4.0, 4.0) + 4.0) * 31.875).round() as u8;
+        }
+        cell
+    }
+
+    /// Deterministic precision band quantization for Tri-Merkle Axis 3.
+    pub fn quantized_precision_q16(&self) -> [u16; 8] {
+        let mut out = [0u16; 8];
+        for d in 0..8 {
+            let v = if self.inv_diag_var[d].is_finite() {
+                self.inv_diag_var[d]
+            } else {
+                1.0
+            };
+            out[d] = (v.clamp(0.0, 655.35) * 100.0).round() as u16;
+        }
+        out
+    }
+
+    pub fn to_bytes(&self) -> [u8; SPLAT_BYTE_LEN] {
+        let mut buf = [0u8; SPLAT_BYTE_LEN];
+        for i in 0..8 {
+            buf[i * 4..(i + 1) * 4].copy_from_slice(&self.mu[i].to_le_bytes());
+            buf[32 + i * 4..32 + (i + 1) * 4]
+                .copy_from_slice(&self.inv_diag_var[i].to_le_bytes());
+        }
+        buf[64..68].copy_from_slice(&self.weight.to_le_bytes());
+        buf
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> HeliosResult<Self> {
+        if bytes.len() != SPLAT_BYTE_LEN {
+            return Err(HeliosError::Codec(format!(
+                "expected {SPLAT_BYTE_LEN} bytes for GaussianSplat8D, got {}",
+                bytes.len()
+            )));
+        }
+        let mut mu = [0.0_f32; 8];
+        let mut inv_diag_var = [0.0_f32; 8];
+        for i in 0..8 {
+            mu[i] = f32::from_le_bytes(bytes[i * 4..(i + 1) * 4].try_into().unwrap());
+            inv_diag_var[i] =
+                f32::from_le_bytes(bytes[32 + i * 4..32 + (i + 1) * 4].try_into().unwrap());
+        }
+        let weight = f32::from_le_bytes(bytes[64..68].try_into().unwrap());
+        Ok(Self {
+            mu,
+            inv_diag_var,
+            weight,
+        })
+    }
+}
+
+/// Deterministic quantized snapshot binding Axis 3 (`field_root`) to:
+/// - `GaussianSplat8D` spatial coordinates & precision
+/// - `lithium_physarum` Ring 2 quantized conductance/Li+/dendrite topology
+/// - `blob_pheno` Ring 3 phenotype digest
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuantizedPhenoField {
+    pub splat_cell: [u8; 8],
+    pub splat_precision_q16: [u16; 8],
+    pub synapse_field: QuantizedSynapseField,
+    pub ring3_pheno_digest: Hash32,
+}
+
+impl QuantizedPhenoField {
+    pub fn from_components(
+        splat: &GaussianSplat8D,
+        synapse_field: QuantizedSynapseField,
+        ring3_pheno_digest: Hash32,
+    ) -> Self {
+        Self {
+            splat_cell: splat.quantized_field_cell(),
+            splat_precision_q16: splat.quantized_precision_q16(),
+            synapse_field,
+            ring3_pheno_digest,
+        }
+    }
+
+    pub fn feed_hasher(&self, hasher: &mut Hasher) {
+        hasher.update(&self.splat_cell);
+        for p in self.splat_precision_q16 {
+            hasher.update(&p.to_le_bytes());
+        }
+        hasher.update(&self.synapse_field.mean_conductance_q16.to_le_bytes());
+        hasher.update(&self.synapse_field.mean_li_theta_q16.to_le_bytes());
+        hasher.update(&self.synapse_field.mean_dendrite_q16.to_le_bytes());
+        hasher.update(&self.ring3_pheno_digest);
+    }
+}
+
+/// The Tri-Merkle Witness Anchor ("3-at-Once"): 128 bytes total.
+/// Axes: Content (What) x Causal/Time (When/Why) x Gaussian Field/Pheno (Topology).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriMerkleVertex {
+    pub content_root: Hash32,
+    pub causal_root: Hash32,
+    pub field_root: Hash32,
+    pub triad_seal: Hash32,
+}
+
+impl TriMerkleVertex {
+    /// Forges all 3 Merkle axes and their cross-locked `triad_seal` in one deterministic pass.
+    pub fn forge_three_at_once(
+        payload: &[u8],
+        prev_causal_root: &Hash32,
+        created_unix_ms: u64,
+        origin_island_id: &str,
+        prev_field_root: &Hash32,
+        quantized_field: &QuantizedPhenoField,
+    ) -> Self {
+        // Axis 1: Content Root (matches canonical Blake3 content CID)
+        let content_root = *blake3::hash(payload).as_bytes();
+
+        // Axis 2: Causal / Time Lineage Root
+        let mut causal_h = Hasher::new();
+        causal_h.update(b"HELIOS_AXIS2_CAUSAL_V1");
+        causal_h.update(prev_causal_root);
+        causal_h.update(&created_unix_ms.to_le_bytes());
+        causal_h.update(&(origin_island_id.len() as u64).to_le_bytes());
+        causal_h.update(origin_island_id.as_bytes());
+        causal_h.update(&content_root);
+        let causal_root = *causal_h.finalize().as_bytes();
+
+        // Axis 3: Quantized Gaussian Field / Pheno Topology Root
+        let mut field_h = Hasher::new();
+        field_h.update(b"HELIOS_AXIS3_FIELD_V1");
+        field_h.update(prev_field_root);
+        quantized_field.feed_hasher(&mut field_h);
+        field_h.update(&content_root);
+        let field_root = *field_h.finalize().as_bytes();
+
+        // Master Cross-Lock Seal binding all 3 orthogonal trees
+        let triad_seal = Self::compute_seal(&content_root, &causal_root, &field_root);
+
+        Self {
+            content_root,
+            causal_root,
+            field_root,
+            triad_seal,
+        }
+    }
+
+    pub fn compute_seal(
+        content_root: &Hash32,
+        causal_root: &Hash32,
+        field_root: &Hash32,
+    ) -> Hash32 {
+        let mut triad_h = Hasher::new();
+        triad_h.update(b"HELIOS_TRIAD_SEAL_V1");
+        triad_h.update(content_root);
+        triad_h.update(causal_root);
+        triad_h.update(field_root);
+        *triad_h.finalize().as_bytes()
+    }
+
+    pub fn verify_seal(&self) -> bool {
+        self.triad_seal
+            == Self::compute_seal(&self.content_root, &self.causal_root, &self.field_root)
+    }
+
+    pub fn to_bytes(&self) -> [u8; TRIAD_BYTE_LEN] {
+        let mut buf = [0u8; TRIAD_BYTE_LEN];
+        buf[0..32].copy_from_slice(&self.content_root);
+        buf[32..64].copy_from_slice(&self.causal_root);
+        buf[64..96].copy_from_slice(&self.field_root);
+        buf[96..128].copy_from_slice(&self.triad_seal);
+        buf
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> HeliosResult<Self> {
+        if bytes.len() != TRIAD_BYTE_LEN {
+            return Err(HeliosError::Codec(format!(
+                "expected {TRIAD_BYTE_LEN} bytes for TriMerkleVertex, got {}",
+                bytes.len()
+            )));
+        }
+        let mut content_root = [0u8; 32];
+        let mut causal_root = [0u8; 32];
+        let mut field_root = [0u8; 32];
+        let mut triad_seal = [0u8; 32];
+        content_root.copy_from_slice(&bytes[0..32]);
+        causal_root.copy_from_slice(&bytes[32..64]);
+        field_root.copy_from_slice(&bytes[64..96]);
+        triad_seal.copy_from_slice(&bytes[96..128]);
+        Ok(Self {
+            content_root,
+            causal_root,
+            field_root,
+            triad_seal,
+        })
+    }
+}
+6. rust/src/blob_pheno.rs
+Rust
+use crate::lithium_physarum::{quantize_synapse_field, DiffusiveSynapse, ModelTier};
+use crate::tri_merkle::{GaussianSplat8D, QuantizedPhenoField, TriMerkleVertex};
+use crate::{hash_to_hex, Hash32, HeliosError, HeliosResult, GENESIS_HASH};
+use blake3::Hasher;
+use redb::{Database, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::RwLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+// --- 4 Concentric Rings + Fixed-Binary Triad/Splat Sidecars ---
+const RING0_QUARANTINE: TableDefinition<&str, &[u8]> = TableDefinition::new("ring0_quarantine");
+const RING1_MANIFESTS: TableDefinition<&str, &[u8]> = TableDefinition::new("ring1_manifests");
+const RING1_SPLATS: TableDefinition<&str, &[u8]> = TableDefinition::new("ring1_splats");
+const RING1_TRIADS: TableDefinition<&str, &[u8]> = TableDefinition::new("ring1_triads");
+const RING2_SYNAPSES: TableDefinition<&str, &[u8]> = TableDefinition::new("ring2_synapses");
+const RING3_PHENOTYPE: TableDefinition<&str, &[u8]> = TableDefinition::new("ring3_phenotype");
+const META_ROOTS: TableDefinition<&str, &[u8]> = TableDefinition::new("meta_roots");
+
+const KEY_HEAD_CAUSAL: &str = "head_causal_root";
+const KEY_HEAD_FIELD: &str = "head_field_root";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum BlobModality {
+    UserUtterance,
+    AgentThought,
+    ToolArtifact,
+    SensoryFrame,
+    ImmuneSignature,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum ImmuneStatus {
+    Quarantined,
+    ClearedByHydrogen { trust_score: f64 },
+    ClearedByCarbon { trust_score: f64, audit_cid: Option<String> },
+    RejectedMalicious { threat_label: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlobEnvelope {
+    pub cid: String,
+    pub created_unix_ms: u64,
+    pub modality: BlobModality,
+    pub origin_island_id: String,
+    pub parent_cids: Vec<String>,
+    pub byte_len: u64,
+    pub immune_status: ImmuneStatus,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PhenoDomain {
+    CommunicationReflex,
+    ArchitecturalBias,
+    ImmuneAntibody,
+    EmbodimentProfile,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PhenoTrait {
+    pub trait_key: String,
+    pub domain: PhenoDomain,
+    pub expression_strength: f64,
+    pub plasticity_lambda: f64,
+    pub evidence_cids: Vec<String>,
+    pub updated_unix_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct IngestReceipt {
+    pub envelope: BlobEnvelope,
+    pub vertex: TriMerkleVertex,
+    pub splat: GaussianSplat8D,
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldMatch {
+    pub cid: String,
+    pub relevance: f32,
+    pub vertex: TriMerkleVertex,
+    pub envelope: BlobEnvelope,
+}
+
+pub struct HeliocentricStore {
+    db: Database,
+    blob_dir: PathBuf,
+    head_causal_root: RwLock<Hash32>,
+    head_field_root: RwLock<Hash32>,
+}
+
+impl HeliocentricStore {
+    pub fn open(root_dir: PathBuf) -> HeliosResult<Self> {
+        let blob_dir = root_dir.join("blobs");
+        std::fs::create_dir_all(&blob_dir)?;
+        let db = Database::create(root_dir.join("helios_pheno.redb"))?;
+
+        let write_txn = db.begin_write()?;
+        {
+            let _ = write_txn.open_table(RING0_QUARANTINE)?;
+            let _ = write_txn.open_table(RING1_MANIFESTS)?;
+            let _ = write_txn.open_table(RING1_SPLATS)?;
+            let _ = write_txn.open_table(RING1_TRIADS)?;
+            let _ = write_txn.open_table(RING2_SYNAPSES)?;
+            let _ = write_txn.open_table(RING3_PHENOTYPE)?;
+            let _ = write_txn.open_table(META_ROOTS)?;
+        }
+        write_txn.commit()?;
+
+        let (causal, field) = Self::load_head_roots(&db)?;
+
+        Ok(Self {
+            db,
+            blob_dir,
+            head_causal_root: RwLock::new(causal),
+            head_field_root: RwLock::new(field),
+        })
+    }
+
+    fn load_head_roots(db: &Database) -> HeliosResult<(Hash32, Hash32)> {
+        let read_txn = db.begin_read()?;
+        let table = read_txn.open_table(META_ROOTS)?;
+        let causal = match table.get(KEY_HEAD_CAUSAL)? {
+            Some(g) if g.value().len() == 32 => g.value().try_into().unwrap(),
+            _ => GENESIS_HASH,
+        };
+        let field = match table.get(KEY_HEAD_FIELD)? {
+            Some(g) if g.value().len() == 32 => g.value().try_into().unwrap(),
+            _ => GENESIS_HASH,
+        };
+        Ok((causal, field))
+    }
+
+    pub fn current_head_roots(&self) -> (Hash32, Hash32) {
+        let c = *self.head_causal_root.read().unwrap();
+        let f = *self.head_field_root.read().unwrap();
+        (c, f)
+    }
+
+    /// Deterministically hashes Ring 2 + Ring 3 state for Tri-Merkle Axis 3.
+    pub fn snapshot_quantized_field(&self, splat: &GaussianSplat8D) -> HeliosResult<QuantizedPhenoField> {
+        let read_txn = self.db.begin_read()?;
+
+        // Ring 2 quantized topology
+        let syn_table = read_txn.open_table(RING2_SYNAPSES)?;
+        let mut synapses = Vec::new();
+        for item in syn_table.iter()? {
+            let (_, val) = item?;
+            let syn: DiffusiveSynapse = serde_json::from_slice(val.value())?;
+            synapses.push(syn);
+        }
+        let synapse_field = quantize_synapse_field(&synapses);
+
+        // Ring 3 deterministic phenotype digest (B-tree iterates in sorted key order)
+        let pheno_table = read_txn.open_table(RING3_PHENOTYPE)?;
+        let mut hasher = Hasher::new();
+        hasher.update(b"HELIOS_RING3_PHENO_V1");
+        for item in pheno_table.iter()? {
+            let (k, val) = item?;
+            let trait_rec: PhenoTrait = serde_json::from_slice(val.value())?;
+            let quantized_strength = if trait_rec.expression_strength.is_finite() {
+                (trait_rec.expression_strength.clamp(-1.0, 1.0) * 10_000.0).round() as i32
+            } else {
+                0
+            };
+            let key_bytes = k.value().as_bytes();
+            hasher.update(&(key_bytes.len() as u32).to_le_bytes());
+            hasher.update(key_bytes);
+            hasher.update(&quantized_strength.to_le_bytes());
+        }
+        let ring3_digest = *hasher.finalize().as_bytes();
+
+        Ok(QuantizedPhenoField::from_components(
+            splat,
+            synapse_field,
+            ring3_digest,
+        ))
+    }
+
+    /// Ingest raw bytes into Ring 0 (Quarantine) or Ring 1 (Sun Core if `trusted_internal`).
+    /// Quarantined blobs get a provisional vertex but DO NOT advance Ring 1 head roots.
+    pub fn ingest_blob(
+        &self,
+        payload: &[u8],
+        modality: BlobModality,
+        origin_island_id: String,
+        parent_cids: Vec<String>,
+        splat: GaussianSplat8D,
+        trusted_internal: bool,
+    ) -> HeliosResult<IngestReceipt> {
+        let content_hash = *blake3::hash(payload).as_bytes();
+        let cid = hash_to_hex(&content_hash);
+
+        let shard_dir = self.blob_dir.join(&cid[0..2]);
+        std::fs::create_dir_all(&shard_dir)?;
+        let blob_path = shard_dir.join(&cid);
+        if !blob_path.exists() {
+            std::fs::write(&blob_path, payload)?;
+        }
+
+        let now_ms = now_unix_ms();
+        let envelope = BlobEnvelope {
+            cid: cid.clone(),
+            created_unix_ms: now_ms,
+            modality,
+            origin_island_id: origin_island_id.clone(),
+            parent_cids,
+            byte_len: payload.len() as u64,
+            immune_status: if trusted_internal {
+                ImmuneStatus::ClearedByHydrogen { trust_score: 0.9 }
+            } else {
+                ImmuneStatus::Quarantined
+            },
+        };
+
+        let quantized_field = self.snapshot_quantized_field(&splat)?;
+        let (prev_causal, prev_field) = self.current_head_roots();
+        let vertex = TriMerkleVertex::forge_three_at_once(
+            payload,
+            &prev_causal,
+            now_ms,
+            &origin_island_id,
+            &prev_field,
+            &quantized_field,
+        );
+
+        let env_bytes = serde_json::to_vec(&envelope)?;
+        let splat_bytes = splat.to_bytes();
+        let triad_bytes = vertex.to_bytes();
+
+        let write_txn = self.db.begin_write()?;
+        {
+            if trusted_internal {
+                let mut m = write_txn.open_table(RING1_MANIFESTS)?;
+                m.insert(cid.as_str(), env_bytes.as_slice())?;
+                let mut meta = write_txn.open_table(META_ROOTS)?;
+                meta.insert(KEY_HEAD_CAUSAL, vertex.causal_root.as_slice())?;
+                meta.insert(KEY_HEAD_FIELD, vertex.field_root.as_slice())?;
+            } else {
+                let mut q = write_txn.open_table(RING0_QUARANTINE)?;
+                q.insert(cid.as_str(), env_bytes.as_slice())?;
+            }
+            let mut s = write_txn.open_table(RING1_SPLATS)?;
+            s.insert(cid.as_str(), splat_bytes.as_slice())?;
+            let mut t = write_txn.open_table(RING1_TRIADS)?;
+            t.insert(cid.as_str(), triad_bytes.as_slice())?;
+        }
+        write_txn.commit()?;
+
+        if trusted_internal {
+            *self.head_causal_root.write().unwrap() = vertex.causal_root;
+            *self.head_field_root.write().unwrap() = vertex.field_root;
+        }
+
+        Ok(IngestReceipt {
+            envelope,
+            vertex,
+            splat,
+        })
+    }
+
+    /// Carbon Antivirus Promotion: verifies raw blob integrity on disk, moves from Ring 0 -> Ring 1,
+    /// re-forges Tri-Merkle witness anchored to current Ring 1 head roots, and advances the Sun Core.
+    pub fn promote_from_quarantine(
+        &self,
+        cid: &str,
+        trust_score: f64,
+        audit_cid: Option<String>,
+    ) -> HeliosResult<Option<IngestReceipt>> {
+        let raw_payload = self.read_blob_bytes(cid)?;
+        let actual_hash = hash_to_hex(blake3::hash(&raw_payload).as_bytes());
+        if actual_hash != cid {
+            return Err(HeliosError::IntegrityFailure {
+                cid: cid.to_string(),
+                reason: "blob bytes on disk failed blake3 hash verification".to_string(),
+            });
+        }
+
+        let write_txn = self.db.begin_write()?;
+        let receipt = {
+            let mut q = write_txn.open_table(RING0_QUARANTINE)?;
+            let existing = q.remove(cid)?.map(|g| g.value().to_vec());
+            let Some(env_bytes) = existing else {
+                return Ok(None);
+            };
+
+            let mut env: BlobEnvelope = serde_json::from_slice(&env_bytes)?;
+            env.immune_status = ImmuneStatus::ClearedByCarbon {
+                trust_score: trust_score.clamp(0.0, 1.0),
+                audit_cid,
+            };
+
+            let splat = {
+                let s_table = write_txn.open_table(RING1_SPLATS)?;
+                match s_table.get(cid)? {
+                    Some(g) => GaussianSplat8D::from_bytes(g.value())?,
+                    None => GaussianSplat8D::default(),
+                }
+            };
+
+            let quantized_field = self.snapshot_quantized_field(&splat)?;
+            let (prev_causal, prev_field) = self.current_head_roots();
+            let vertex = TriMerkleVertex::forge_three_at_once(
+                &raw_payload,
+                &prev_causal,
+                env.created_unix_ms,
+                &env.origin_island_id,
+                &prev_field,
+                &quantized_field,
+            );
+
+            let updated_env = serde_json::to_vec(&env)?;
+            let mut m = write_txn.open_table(RING1_MANIFESTS)?;
+            m.insert(cid, updated_env.as_slice())?;
+
+            let mut t = write_txn.open_table(RING1_TRIADS)?;
+            t.insert(cid, vertex.to_bytes().as_slice())?;
+
+            let mut meta = write_txn.open_table(META_ROOTS)?;
+            meta.insert(KEY_HEAD_CAUSAL, vertex.causal_root.as_slice())?;
+            meta.insert(KEY_HEAD_FIELD, vertex.field_root.as_slice())?;
+
+            IngestReceipt {
+                envelope: env,
+                vertex,
+                splat,
+            }
+        };
+        write_txn.commit()?;
+
+        *self.head_causal_root.write().unwrap() = receipt.vertex.causal_root;
+        *self.head_field_root.write().unwrap() = receipt.vertex.field_root;
+
+        Ok(Some(receipt))
+    }
+
+    pub fn reject_quarantined(
+        &self,
+        cid: &str,
+        threat_label: String,
+    ) -> HeliosResult<Option<BlobEnvelope>> {
+        let write_txn = self.db.begin_write()?;
+        let rejected = {
+            let mut q = write_txn.open_table(RING0_QUARANTINE)?;
+            let existing = q.get(cid)?.map(|g| g.value().to_vec());
+            let Some(bytes) = existing else {
+                return Ok(None);
+            };
+            let mut env: BlobEnvelope = serde_json::from_slice(&bytes)?;
+            env.immune_status = ImmuneStatus::RejectedMalicious { threat_label };
+            let updated = serde_json::to_vec(&env)?;
+            q.insert(cid, updated.as_slice())?;
+            Some(env)
+        };
+        write_txn.commit()?;
+        Ok(rejected)
+    }
+
+    /// Ring 2: Step or create a Lithium-Diffused Physarum synapse between two cleared CIDs.
+    pub fn step_synapse(
+        &self,
+        from_cid_hex: &str,
+        to_cid_hex: &str,
+        tier: ModelTier,
+        flux_q: f64,
+        verified_ground_truth: bool,
+        neighbor_mean_theta: f64,
+        dt_secs: f64,
+    ) -> HeliosResult<DiffusiveSynapse> {
+        let from_hash = crate::hex_to_hash(from_cid_hex)?;
+        let to_hash = crate::hex_to_hash(to_cid_hex)?;
+        let key = DiffusiveSynapse::edge_key(from_cid_hex, to_cid_hex);
+        let now_ms = now_unix_ms();
+
+        let write_txn = self.db.begin_write()?;
+        let updated = {
+            let mut table = write_txn.open_table(RING2_SYNAPSES)?;
+            let existing = table.get(key.as_str())?.map(|g| g.value().to_vec());
+            let mut syn = match existing {
+                Some(bytes) => serde_json::from_slice(&bytes)?,
+                None => DiffusiveSynapse::new(from_hash, to_hash, tier, now_ms),
+            };
+            syn.step_lithium_mold(
+                flux_q,
+                verified_ground_truth,
+                neighbor_mean_theta,
+                dt_secs,
+                now_ms,
+            );
+            let encoded = serde_json::to_vec(&syn)?;
+            table.insert(key.as_str(), encoded.as_slice())?;
+            syn
+        };
+        write_txn.commit()?;
+        Ok(updated)
+    }
+
+    /// Ring 3: Express a Phenotype Trait. Enforces the Antivirus Perimeter:
+    /// evidence_cid MUST already exist in Ring 1 (cleared).
+    pub fn express_pheno_trait(
+        &self,
+        trait_key: &str,
+        domain: PhenoDomain,
+        signal_delta: f64,
+        evidence_cid: &str,
+        plasticity_lambda: f64,
+    ) -> HeliosResult<PhenoTrait> {
+        let now_ms = now_unix_ms();
+        let write_txn = self.db.begin_write()?;
+        let updated = {
+            let m_table = write_txn.open_table(RING1_MANIFESTS)?;
+            if m_table.get(evidence_cid)?.is_none() {
+                return Err(HeliosError::QuarantineViolation(format!(
+                    "evidence CID {evidence_cid} is not cleared in Ring 1"
+                )));
+            }
+
+            let mut p_table = write_txn.open_table(RING3_PHENOTYPE)?;
+            let existing = p_table
+                .get(trait_key)?
+                .and_then(|g| serde_json::from_slice::<PhenoTrait>(g.value()).ok());
+
+            let mut pheno = existing.unwrap_or(PhenoTrait {
+                trait_key: trait_key.to_string(),
+                domain,
+                expression_strength: 0.0,
+                plasticity_lambda: plasticity_lambda.max(0.0),
+                evidence_cids: Vec::new(),
+                updated_unix_ms: now_ms,
+            });
+
+            let dt_hours = ((now_ms.saturating_sub(pheno.updated_unix_ms)) as f64) / 3_600_000.0;
+            let decayed = pheno.expression_strength * (-pheno.plasticity_lambda * dt_hours).exp();
+            let delta = if signal_delta.is_finite() { signal_delta } else { 0.0 };
+            pheno.expression_strength = (decayed + delta).tanh();
+            pheno.updated_unix_ms = now_ms;
+
+            if !pheno.evidence_cids.iter().any(|c| c == evidence_cid) {
+                pheno.evidence_cids.push(evidence_cid.to_string());
+            }
+
+            let encoded = serde_json::to_vec(&pheno)?;
+            p_table.insert(trait_key, encoded.as_slice())?;
+            pheno
+        };
+        write_txn.commit()?;
+        Ok(updated)
+    }
+
+    /// Omni-directional Gaussian field query across cleared Ring 1 manifests ONLY.
+    pub fn query_gaussian_field(
+        &self,
+        query: &[f32; 8],
+        top_k: usize,
+        min_relevance: f32,
+    ) -> HeliosResult<Vec<FieldMatch>> {
+        if top_k == 0 {
+            return Ok(Vec::new());
+        }
+        let read_txn = self.db.begin_read()?;
+        let m_table = read_txn.open_table(RING1_MANIFESTS)?;
+        let s_table = read_txn.open_table(RING1_SPLATS)?;
+        let t_table = read_txn.open_table(RING1_TRIADS)?;
+
+        let mut matches = Vec::new();
+        for item in m_table.iter()? {
+            let (k, v) = item?;
+            let cid = k.value();
+            let Some(splat_guard) = s_table.get(cid)? else {
+                continue;
+            };
+            let splat = GaussianSplat8D::from_bytes(splat_guard.value())?;
+            let relevance = splat.field_influence(query);
+            if relevance < min_relevance {
+                continue;
+            }
+            let Some(triad_guard) = t_table.get(cid)? else {
+                continue;
+            };
+            let vertex = TriMerkleVertex::from_bytes(triad_guard.value())?;
+            let envelope: BlobEnvelope = serde_json::from_slice(v.value())?;
+            matches.push(FieldMatch {
+                cid: cid.to_string(),
+                relevance,
+                vertex,
+                envelope,
+            });
+        }
+
+        matches.sort_by(|a, b| b.relevance.total_cmp(&a.relevance));
+        matches.truncate(top_k);
+        Ok(matches)
+    }
+
+    /// Cryptographic witness audit: checks raw blob bytes on disk against Ring 1 Tri-Merkle seal.
+    pub fn verify_triad(&self, cid: &str) -> HeliosResult<bool> {
+        let read_txn = self.db.begin_read()?;
+        let m_table = read_txn.open_table(RING1_MANIFESTS)?;
+        if m_table.get(cid)?.is_none() {
+            return Ok(false);
+        }
+        let t_table = read_txn.open_table(RING1_TRIADS)?;
+        let Some(triad_guard) = t_table.get(cid)? else {
+            return Ok(false);
+        };
+        let vertex = TriMerkleVertex::from_bytes(triad_guard.value())?;
+        if !vertex.verify_seal() {
+            return Ok(false);
+        }
+        let bytes = self.read_blob_bytes(cid)?;
+        let disk_root = *blake3::hash(&bytes).as_bytes();
+        Ok(disk_root == vertex.content_root && hash_to_hex(&disk_root) == cid)
+    }
+
+    pub fn list_pheno_traits(&self) -> HeliosResult<Vec<PhenoTrait>> {
+        let read_txn = self.db.begin_read()?;
+        let p_table = read_txn.open_table(RING3_PHENOTYPE)?;
+        let mut out = Vec::new();
+        for item in p_table.iter()? {
+            let (_, val) = item?;
+            let trait_rec: PhenoTrait = serde_json::from_slice(val.value())?;
+            out.push(trait_rec);
+        }
+        Ok(out)
+    }
+
+    pub fn read_blob_bytes(&self, cid: &str) -> HeliosResult<Vec<u8>> {
+        if cid.len() < 2 || !cid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(HeliosError::InvalidCid(cid.to_string()));
+        }
+        let path = self.blob_dir.join(&cid[0..2]).join(cid);
+        Ok(std::fs::read(path)?)
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+7. rust/src/api.rs (Flat FFI Surface for flutter_rust_bridge)
+Rust
+use crate::blob_pheno::{BlobModality, HeliocentricStore, PhenoDomain};
+use crate::crt_tuner::{CrtSignalField, CrtTuneStatus, CRT_LANES};
+use crate::lithium_physarum::ModelTier;
+use crate::tri_merkle::GaussianSplat8D;
+use crate::{hash_to_hex, HeliosError};
+use dashmap::DashMap;
+use flutter_rust_bridge::frb;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock, RwLock};
+
+struct HeliosRuntime {
+    store: HeliocentricStore,
+    crt: Mutex<CrtSignalField>,
+    island_pressures: DashMap<String, f64>,
+}
+
+static RUNTIME: OnceLock<RwLock<Option<HeliosRuntime>>> = OnceLock::new();
+
+fn runtime_cell() -> &'static RwLock<Option<HeliosRuntime>> {
+    RUNTIME.get_or_init(|| RwLock::new(None))
+}
+
+#[derive(Clone, Debug)]
+pub struct FfiIngestReceipt {
+    pub cid: String,
+    pub triad_seal_hex: String,
+    pub causal_root_hex: String,
+    pub field_root_hex: String,
+    pub quarantined: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FfiFieldHit {
+    pub cid: String,
+    pub relevance: f32,
+    pub triad_seal_hex: String,
+    pub origin_island_id: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct FfiPhenoEntry {
+    pub trait_key: String,
+    pub expression_strength: f64,
+    pub evidence_count: u32,
+}
+
+#[frb(sync)]
+pub fn init_helios_core(root_dir: String, crt_lock_threshold: f32) -> anyhow::Result<bool> {
+    let store = HeliocentricStore::open(PathBuf::from(root_dir))?;
+    let runtime = HeliosRuntime {
+        store,
+        crt: Mutex::new(CrtSignalField::new(crt_lock_threshold)),
+        island_pressures: DashMap::new(),
+    };
+    *runtime_cell().write().unwrap() = Some(runtime);
+    Ok(true)
+}
+
+#[frb(sync)]
+pub fn tune_crt_bytes(payload: Vec<u8>, verified: bool) -> anyhow::Result<CrtTuneStatus> {
+    let guard = runtime_cell().read().unwrap();
+    let rt = guard.as_ref().ok_or(HeliosError::NotInitialized)?;
+    let wave = CrtSignalField::project_bytes_to_wave(&payload);
+    let mut crt = rt.crt.lock().unwrap();
+    Ok(crt.tune_frame(&wave, verified))
+}
+
+#[frb(sync)]
+pub fn tune_crt_wave(wave: Vec<f32>, verified: bool) -> anyhow::Result<CrtTuneStatus> {
+    let guard = runtime_cell().read().unwrap();
+    let rt = guard.as_ref().ok_or(HeliosError::NotInitialized)?;
+    let mut buf = [0.0_f32; CRT_LANES];
+    for (i, val) in wave.iter().take(CRT_LANES).enumerate() {
+        buf[i] = *val;
+    }
+    let mut crt = rt.crt.lock().unwrap();
+    Ok(crt.tune_frame(&buf, verified))
+}
+
+#[frb(sync)]
+pub fn ingest_blob_ffi(
+    payload: Vec<u8>,
+    modality_code: u8,
+    origin_island_id: String,
+    parent_cids: Vec<String>,
+    mu_8d: Vec<f32>,
+    sigma: f32,
+    trusted_internal: bool,
+) -> anyhow::Result<FfiIngestReceipt> {
+    let guard = runtime_cell().read().unwrap();
+    let rt = guard.as_ref().ok_or(HeliosError::NotInitialized)?;
+
+    let modality = match modality_code {
+        0 => BlobModality::UserUtterance,
+        1 => BlobModality::AgentThought,
+        2 => BlobModality::ToolArtifact,
+        3 => BlobModality::SensoryFrame,
+        _ => BlobModality::ImmuneSignature,
+    };
+
+    let mut mu = [0.0_f32; 8];
+    for (i, v) in mu_8d.iter().take(8).enumerate() {
+        mu[i] = *v;
+    }
+    let splat = GaussianSplat8D::from_sigma(mu, sigma, 1.0);
+
+    let receipt = rt.store.ingest_blob(
+        &payload,
+        modality,
+        origin_island_id,
+        parent_cids,
+        splat,
+        trusted_internal,
+    )?;
+
+    Ok(FfiIngestReceipt {
+        cid: receipt.envelope.cid,
+        triad_seal_hex: hash_to_hex(&receipt.vertex.triad_seal),
+        causal_root_hex: hash_to_hex(&receipt.vertex.causal_root),
+        field_root_hex: hash_to_hex(&receipt.vertex.field_root),
+        quarantined: !trusted_internal,
+    })
+}
+
+#[frb(sync)]
+pub fn promote_quarantined_ffi(
+    cid: String,
+    trust_score: f64,
+    audit_cid: Option<String>,
+) -> anyhow::Result<Option<FfiIngestReceipt>> {
+    let guard = runtime_cell().read().unwrap();
+    let rt = guard.as_ref().ok_or(HeliosError::NotInitialized)?;
+    let promoted = rt
+        .store
+        .promote_from_quarantine(&cid, trust_score, audit_cid)?;
+    Ok(promoted.map(|r| FfiIngestReceipt {
+        cid: r.envelope.cid,
+        triad_seal_hex: hash_to_hex(&r.vertex.triad_seal),
+        causal_root_hex: hash_to_hex(&r.vertex.causal_root),
+        field_root_hex: hash_to_hex(&r.vertex.field_root),
+        quarantined: false,
+    }))
+}
+
+#[frb(sync)]
+pub fn step_synapse_ffi(
+    from_cid: String,
+    to_cid: String,
+    use_carbon: bool,
+    flux_q: f64,
+    verified_ground_truth: bool,
+    neighbor_mean_theta: f64,
+    dt_secs: f64,
+    task_viscosity: f64,
+    island_id: String,
+) -> anyhow::Result<f64> {
+    let guard = runtime_cell().read().unwrap();
+    let rt = guard.as_ref().ok_or(HeliosError::NotInitialized)?;
+    let tier = if use_carbon {
+        ModelTier::CarbonDeep
+    } else {
+        ModelTier::HydrogenFast
+    };
+    let syn = rt.store.step_synapse(
+        &from_cid,
+        &to_cid,
+        tier,
+        flux_q,
+        verified_ground_truth,
+        neighbor_mean_theta,
+        dt_secs,
+    )?;
+    let pressure = rt
+        .island_pressures
+        .get(&island_id)
+        .map(|p| *p)
+        .unwrap_or(0.0);
+    Ok(syn.effective_conductance(task_viscosity, pressure))
+}
+
+#[frb(sync)]
+pub fn set_island_pressure(island_id: String, pressure: f64) -> anyhow::Result<()> {
+    let guard = runtime_cell().read().unwrap();
+    let rt = guard.as_ref().ok_or(HeliosError::NotInitialized)?;
+    rt.island_pressures.insert(island_id, pressure.max(0.0));
+    Ok(())
+}
+
+#[frb(sync)]
+pub fn express_pheno_ffi(
+    trait_key: String,
+    domain_code: u8,
+    signal_delta: f64,
+    evidence_cid: String,
+    plasticity_lambda: f64,
+) -> anyhow::Result<f64> {
+    let guard = runtime_cell().read().unwrap();
+    let rt = guard.as_ref().ok_or(HeliosError::NotInitialized)?;
+    let domain = match domain_code {
+        0 => PhenoDomain::CommunicationReflex,
+        1 => PhenoDomain::ArchitecturalBias,
+        2 => PhenoDomain::ImmuneAntibody,
+        _ => PhenoDomain::EmbodimentProfile,
+    };
+    let updated = rt.store.express_pheno_trait(
+        &trait_key,
+        domain,
+        signal_delta,
+        &evidence_cid,
+        plasticity_lambda,
+    )?;
+    Ok(updated.expression_strength)
+}
+
+#[frb(sync)]
+pub fn query_field_ffi(
+    query_8d: Vec<f32>,
+    top_k: u32,
+    min_relevance: f32,
+) -> anyhow::Result<Vec<FfiFieldHit>> {
+    let guard = runtime_cell().read().unwrap();
+    let rt = guard.as_ref().ok_or(HeliosError::NotInitialized)?;
+    let mut q = [0.0_f32; 8];
+    for (i, v) in query_8d.iter().take(8).enumerate() {
+        q[i] = *v;
+    }
+    let hits = rt
+        .store
+        .query_gaussian_field(&q, top_k as usize, min_relevance)?;
+    Ok(hits
+        .into_iter()
+        .map(|h| FfiFieldHit {
+            cid: h.cid,
+            relevance: h.relevance,
+            triad_seal_hex: hash_to_hex(&h.vertex.triad_seal),
+            origin_island_id: h.envelope.origin_island_id,
+        })
+        .collect())
+}
+
+#[frb(sync)]
+pub fn verify_triad_ffi(cid: String) -> anyhow::Result<bool> {
+    let guard = runtime_cell().read().unwrap();
+    let rt = guard.as_ref().ok_or(HeliosError::NotInitialized)?;
+    Ok(rt.store.verify_triad(&cid)?)
+}
+
+#[frb(sync)]
+pub fn snapshot_pheno_ffi() -> anyhow::Result<Vec<FfiPhenoEntry>> {
+    let guard = runtime_cell().read().unwrap();
+    let rt = guard.as_ref().ok_or(HeliosError::NotInitialized)?;
+    let traits = rt.store.list_pheno_traits()?;
+    Ok(traits
+        .into_iter()
+        .map(|t| FfiPhenoEntry {
+            trait_key: t.trait_key,
+            expression_strength: t.expression_strength,
+            evidence_count: t.evidence_cids.len() as u32,
+        })
+        .collect())
+}
+8. Deterministic Integration Tests (rust/tests/substrate_tests.rs)
+Add rust/tests/substrate_tests.rs so cargo test verifies every invariant end-to-end:
+Rust
+use helios_core::blob_pheno::{BlobModality, HeliocentricStore, PhenoDomain};
+use helios_core::crt_tuner::CrtSignalField;
+use helios_core::lithium_physarum::{DiffusiveSynapse, ModelTier};
+use helios_core::tri_merkle::{GaussianSplat8D, QuantizedPhenoField, TriMerkleVertex};
+use helios_core::{HeliosError, GENESIS_HASH};
+use tempfile::tempdir;
+
+#[test]
+fn tri_merkle_axis3_reflects_pheno_and_synapse_changes() {
+    let splat = GaussianSplat8D::from_sigma([1.0, -0.5, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0], 0.5, 1.0);
+    let syn_a = DiffusiveSynapse::new([1u8; 32], [2u8; 32], ModelTier::HydrogenFast, 100);
+    let mut syn_b = syn_a.clone();
+    syn_b.step_lithium_mold(3.0, false, 0.0, 2.0, 200);
+
+    let q_a = helios_core::lithium_physarum::quantize_synapse_field(&[syn_a]);
+    let q_b = helios_core::lithium_physarum::quantize_synapse_field(&[syn_b]);
+
+    let field_a = QuantizedPhenoField::from_components(&splat, q_a, [7u8; 32]);
+    let field_b = QuantizedPhenoField::from_components(&splat, q_b, [7u8; 32]);
+
+    let v1 = TriMerkleVertex::forge_three_at_once(
+        b"same payload",
+        &GENESIS_HASH,
+        1000,
+        "island-1",
+        &GENESIS_HASH,
+        &field_a,
+    );
+    let v2 = TriMerkleVertex::forge_three_at_once(
+        b"same payload",
+        &GENESIS_HASH,
+        1000,
+        "island-1",
+        &GENESIS_HASH,
+        &field_b,
+    );
+
+    assert_eq!(v1.content_root, v2.content_root);
+    assert_eq!(v1.causal_root, v2.causal_root);
+    assert_ne!(v1.field_root, v2.field_root);
+    assert_ne!(v1.triad_seal, v2.triad_seal);
+    assert!(v1.verify_seal() && v2.verify_seal());
+}
+
+#[test]
+fn lithium_dendrite_throttles_unverified_spam() {
+    let mut syn = DiffusiveSynapse::new([1u8; 32], [2u8; 32], ModelTier::HydrogenFast, 0);
+    let initial = syn.effective_conductance(0.2, 0.0);
+
+    // Spam unverified high flux -> Li+ saturates and dendrites grow
+    for step in 1..=10 {
+        syn.step_lithium_mold(2.5, false, 0.05, 1.0, step * 1000);
+    }
+    let throttled = syn.effective_conductance(0.2, 0.0);
+    assert!(throttled < initial, "expected unverified spam to throttle conductance");
+
+    // Verified ground-truth annealing strips dendrites
+    for step in 11..=30 {
+        syn.step_lithium_mold(1.0, true, 0.1, 1.0, step * 1000);
+    }
+    let annealed = syn.effective_conductance(0.2, 0.0);
+    assert!(annealed > throttled);
+}
+
+#[test]
+fn quarantine_perimeter_blocks_ring3_and_promotes_cleanly() {
+    let dir = tempdir().unwrap();
+    let store = HeliocentricStore::open(dir.path().to_path_buf()).unwrap();
+    let splat = GaussianSplat8D::from_sigma([0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.4, 1.0);
+
+    // 1. Untrusted external blob lands in Ring 0
+    let receipt = store
+        .ingest_blob(
+            b"external untrusted payload",
+            BlobModality::UserUtterance,
+            "island-ext".into(),
+            vec![],
+            splat,
+            false,
+        )
+        .unwrap();
+
+    // Ring 0 cannot advance Ring 1 head roots or mutate Ring 3
+    assert_eq!(store.current_head_roots(), (GENESIS_HASH, GENESIS_HASH));
+    let err = store
+        .express_pheno_trait(
+            "reflex.test",
+            PhenoDomain::CommunicationReflex,
+            0.5,
+            &receipt.envelope.cid,
+            0.1,
+        )
+        .unwrap_err();
+    assert!(matches!(err, HeliosError::QuarantineViolation(_)));
+    assert!(!store.verify_triad(&receipt.envelope.cid).unwrap());
+
+    // 2. Carbon promotes blob from Ring 0 -> Ring 1
+    let promoted = store
+        .promote_from_quarantine(&receipt.envelope.cid, 0.96, None)
+        .unwrap()
+        .unwrap();
+    assert!(promoted.vertex.verify_seal());
+    assert!(store.verify_triad(&promoted.envelope.cid).unwrap());
+    assert_ne!(store.current_head_roots(), (GENESIS_HASH, GENESIS_HASH));
+
+    // 3. Now Ring 3 phenotype expression succeeds and Gaussian field query finds it
+    let pheno = store
+        .express_pheno_trait(
+            "reflex.test",
+            PhenoDomain::CommunicationReflex,
+            0.8,
+            &promoted.envelope.cid,
+            0.05,
+        )
+        .unwrap();
+    assert!(pheno.expression_strength > 0.5);
+
+    let hits = store
+        .query_gaussian_field(&[0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 5, 0.1)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].cid, promoted.envelope.cid);
+}
+
+#[test]
+fn crt_tuner_locks_coherent_signal_out_of_noise() {
+    let mut crt = CrtSignalField::new(0.70);
+    let signal = CrtSignalField::project_bytes_to_wave(b"consistent user intent vector");
+
+    let mut locked = false;
+    for _ in 0..20 {
+        let status = crt.tune_frame(&signal, true);
+        if status.locked {
+            locked = true;
+            break;
+        }
+    }
+    assert!(locked, "CRT tuner failed to lock onto coherent signal");
+}
+9. AGENTS.md (Repo Root)
+Markdown
+# Helios Agent Architecture Constitution
+
+This repository implements **Helios Agent**, a two-layer polyglot architecture:
+1. **`rust/` (`helios_core`)** — Deterministic cryptographic memory, Gaussian field retrieval, Lithium-diffused Physarum routing, and CRT signal gating.
+2. **`lib/` (`helios_agent`)** — Flutter 120fps glass face, disposable Dart `Isolate` subagent islands, and Gemini 4 (`Carbon` / `Hydrogen`) model routing.
+
+---
+
+## Mandatory Crate Invariants (`rust/src/`)
+
+1. **Pure Substrate Decoupling:**
+   - `rust/` MUST NOT contain LLM prompts, API clients, HTTP/WebSocket servers, or Flutter/UI (`dart:ui`) imports.
+   - Routing metadata (`Observer/Perspective`, `Action/Motor`, `EmbodimentMode`) stays in `lib/`; `rust/` only computes deterministic physics, storage, and cryptographic witness receipts.
+
+2. **Tri-Merkle Axis 3 Lock (`Content × Causal × Gaussian Field/Pheno`):**
+   - Every cleared Ring 1 write MUST forge all 3 axes atomically via `TriMerkleVertex::forge_three_at_once`:
+     - **Axis 1 (`content_root`)**: Canonical `blake3` hash of immutable raw blob bytes.
+     - **Axis 2 (`causal_root`)**: Chained lineage (`prev_causal_root`, timestamp, `origin_island_id`, `content_root`).
+     - **Axis 3 (`field_root`)**: Bound strictly to cross-platform fixed-point quantized outputs (`QuantizedPhenoField`) from `GaussianSplat8D`, `lithium_physarum` Ring 2 topology, and `blob_pheno` Ring 3 sorted traits.
+   - Never hash raw `f32`/`f64` floats directly into Merkle nodes; always quantize through fixed-width integer bands first.
+
+3. **4-Ring Antivirus Perimeter:**
+   - Untrusted external payloads MUST enter **Ring 0 (`ring0_quarantine`)** first (`trusted_internal = false`).
+   - Ring 0 blobs MUST NOT advance `head_causal_root` / `head_field_root`, appear in `query_gaussian_field`, or back `express_pheno_trait` (Ring 3) until verified and promoted by `promote_from_quarantine`.
+   - Raw blob files in `blobs/<shard>/<cid>` are **write-once, immutable**. Never mutate existing blob bytes.
+
+4. **Hot-Path Allocation Discipline:**
+   - `crt_tuner.rs` (`CrtSignalField`) MUST remain fixed-size (`256` lanes, zero heap allocations).
+   - `GaussianSplat8D` (`68` bytes) and `TriMerkleVertex` (`128` bytes) MUST store/load via fixed little-endian binary layouts in `redb`, not JSON.
+
+5. **Island Lifecycle & Interrupts (`lib/islands/`):**
+   - Every subagent task runs inside a disposable `SubagentIsland` (`Isolate`) with a hard TTL and cancellation hook.
+   - Checkpoints (`pre_llm`, mid-stream race, `pre_tool`/`post_tool`) persist as immutable `BlobModality::AgentThought` blobs in `helios_core`.
+
+---
+
+## Build, Test & FFI Commands
+
+Run from repo root or `rust/`:
+
+```bash
+# 1. Verify Rust substrate compilation and deterministic unit/integration tests
+cd rust && cargo test
+
+# 2. Check strict formatting & lints
+cd rust && cargo clippy --all-targets -- -D warnings
+
+# 3. Regenerate Dart <-> Rust FFI bindings (run after changing rust/src/api.rs)
+flutter_rust_bridge_codegen generate
+
+# 4. Run Dart/Flutter tests
+flutter test
+Code
+---
+
+Once you drop those files in and run `cd rust && cargo test` + `flutter_rust_bridge_codegen generate`, the next pipe to wire is **`lib/islands/island_lifecycle.dart` + `lib/models/gemini_router.dart`** with the salvaged interruptible checkpoint state machine (`pre_llm` / mid-LLM race / `pre_tool` / `post_tool`) and `sigma`-aware `ActivePhenotypeFrame` calling `init_helios_core`, `tune_crt_bytes`, `ingest_blob_ffi`, and `query_field_ffi`.
